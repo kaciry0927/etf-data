@@ -349,7 +349,9 @@ function assemble(options) {
       futuresDate: futures.latestDate,
       etfCount: etfs.length,
       sample: false,
-      updateNote: '份额数据 T+1 披露，ETF 动向于每日 23:00 更新',
+      updateNote:
+        '份额 T+1：上交所约当日 23:00、深交所次日早间披露；' +
+        '期货持仓与龙虎榜为当日收盘后更新（约 15:30 / 18:00）',
       disclaimer: '本工具仅供研究参考，不构成任何投资建议。数据来自交易所、中金所与东方财富公开接口。'
     },
     today,
