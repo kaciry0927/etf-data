@@ -4,7 +4,7 @@
  * 快照生成器。
  *
  * 输入：交易所份额 + 东方财富收盘价 + 中金所持仓排名 + 静态持仓基准
- * 输出：与小程序页面完全对齐的数据结构（见 README 第 7 节）
+ * 输出：与小程序页面完全对齐的数据结构（字段与计算口径见 README 第 4 节）
  *
  * 首次运行会回补历史（约 147 个交易日），所有原始数据按日期写入
  * server/.cache，之后每日只补缺失的日期。
@@ -18,6 +18,8 @@ const { ETFS, CODES, PRODUCTS, PRODUCT_NAMES, PRODUCT_COLORS, BASELINE } = requi
 const sse = require('./sse')
 const szse = require('./szse')
 const eastmoney = require('./eastmoney')
+const tencent = require('./tencent')
+const sina = require('./sina')
 const cffex = require('./cffex')
 
 const DEFAULT_CACHE_DIR = path.resolve(__dirname, '..', '.cache')
@@ -83,52 +85,118 @@ function progressLogger(log) {
 
 /* -------------------- 抓取增量 -------------------- */
 
-async function refreshKline(kline, days, log) {
+/**
+ * 把备用源返回的日线合并进已有序列：只补缓存最后一个日期之后的新日期。
+ * 重叠日期继续用东方财富的复权价，避免腾讯 / 新浪的不复权价改写整段历史。
+ */
+function mergeNewRows(baseRows, extraRows) {
+  const rows = (baseRows || []).map((row) => [String(row[0]), Number(row[1])])
+  const seen = new Set(rows.map((row) => row[0]))
+  let lastDate = ''
+  rows.forEach((row) => {
+    if (row[0] > lastDate) lastDate = row[0]
+  })
+
+  let added = 0
+  ;(extraRows || []).forEach((row) => {
+    const date = String((row && row.date) || '')
+    const close = Number(row && row.close)
+    if (!date || seen.has(date) || (lastDate && date <= lastDate)) return
+    if (!isFinite(close) || close <= 0) return
+    rows.push([date, close])
+    seen.add(date)
+    added++
+  })
+  rows.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+  return { rows, added }
+}
+
+async function refreshKline(kline, days, log, testOptions) {
   const end = isoToday()
   const beg = addDays(end, -(days * 1.7 + 45))
   const failures = []
+  const opts = testOptions || {}
 
-  // 单只 ETF 失败不应该让整次构建失败：东财偶发 socket hang up / 限流时沿用缓存，
-  // 只要 510300（交易日序列锚点）还有数据，就能继续生成快照。
-  // 东财对高频 / 机房 IP 会直接掐连接（socket hang up）。
-  // 放慢节奏、限制总耗时：超过预算就跳过剩余 ETF，沿用缓存继续构建。
-  const RETRY_DELAYS = [0, 1200]
-  const deadline = Date.now() + 120000
+  // 单只 ETF 失败不应该让整次构建失败：东财对机房 IP 会直接掐连接
+  // （socket hang up）。主源失败后用腾讯 / 新浪日线补新日期；放慢节奏、
+  // 限制总耗时，避免 16 只串行重试拖垮整次构建。
+  const RETRY_DELAYS = Array.isArray(opts.retryDelays) ? opts.retryDelays : [0, 1200]
+  const deadline = Date.now() + (Number(opts.budgetMs) || 120000)
+  // 备用源覆盖最近约 180 个交易日，既够补 CI 缓存，也够空缓存时从头生成
+  const fallbackCount = Math.min(640, Math.max(30, Math.ceil(Number(days) || DEFAULT_HISTORY_DAYS) + 30))
   let skipped = 0
+  let primaryOk = 0
+  let fallbackOk = 0
+  let fallbackAddedCodes = 0
 
   await mapLimit(CODES, 2, async (code) => {
     if (Date.now() > deadline) {
       skipped++
       return
     }
+    let emRows = null
+    let lastError = ''
+
     for (let attempt = 0; attempt < RETRY_DELAYS.length; attempt++) {
       if (RETRY_DELAYS[attempt]) await sleep(RETRY_DELAYS[attempt])
       try {
         const rows = await eastmoney.fetchKline(code, beg, end)
         if (!rows || !rows.length) throw new Error('返回空数据')
+        emRows = rows
+        primaryOk++
         kline[code] = {
           updated: end,
           rows: rows.map((r) => [r.date, r.close])
         }
-        return
+        break
       } catch (e) {
-        if (attempt === RETRY_DELAYS.length - 1) {
-          failures.push(code + ' ' + e.message)
-          if (log) log('[kline] ' + code + ' 抓取失败，沿用缓存：' + e.message)
-        }
+        lastError = e.message
       }
     }
+
+    // 东方财富失败时，依次用腾讯 / 新浪的日线补缓存里缺的新日期。
+    // 即使东方财富成功，也检查一遍备用源：主源偶发只返回到上一交易日。
+    let sourceOk = !!emRows
+    let added = 0
+    const fallbackSources = [
+      { name: '腾讯', fetch: (c, count) => tencent.fetchKline(c, { count }) },
+      { name: '新浪', fetch: (c, count) => sina.fetchKline(c, { count }) }
+    ]
+    for (const source of fallbackSources) {
+      try {
+        const rows = await source.fetch(code, fallbackCount)
+        if (!rows || !rows.length) continue
+        sourceOk = true
+        fallbackOk++
+        const base = (kline[code] && kline[code].rows) || []
+        const merged = mergeNewRows(base, rows)
+        if (merged.added) {
+          kline[code] = { updated: end, rows: merged.rows }
+          added += merged.added
+        }
+      } catch (e) {
+        lastError += (lastError ? ' | ' : '') + source.name + '：' + e.message
+      }
+    }
+    if (added) fallbackAddedCodes++
+    if (!sourceOk) failures.push(code + ' ' + lastError)
+    else if (log && !emRows && added) log('[kline] ' + code + ' 东方财富失败，备用源补入 ' + added + ' 天')
   })
 
   if (skipped && log) log('[kline] 超过 120 秒预算，跳过 ' + skipped + ' 只（沿用缓存）')
+
+  if (primaryOk === 0 && fallbackOk === 0) {
+    throw new Error('全部 ETF 日线抓取失败（东方财富、腾讯、新浪均不可用），拒绝沿用旧缓存继续构建')
+  }
 
   if (log) {
     const rows = Object.keys(kline)
       .map((code) => (kline[code] && kline[code].rows ? kline[code].rows.length : 0))
       .sort((a, b) => b - a)
     log(
-      '[kline] ' + (CODES.length - failures.length) + '/' + CODES.length +
-      ' 只 ETF 收盘价已更新' + (failures.length ? '（' + failures.length + ' 只沿用缓存）' : '') +
+      '[kline] 东方财富 ' + primaryOk + '/' + CODES.length +
+      ' 只成功 · 备用源 ' + fallbackOk + ' 次成功 · 备用源补入新日期 ' + fallbackAddedCodes + ' 只' +
+      (failures.length ? ' · ' + failures.length + ' 只仍沿用缓存' : '') +
       ' · 行数最多 ' + (rows[0] || 0) + ' 天'
     )
     if (failures.length) log('[kline] 失败明细：' + failures.slice(0, 5).join(' | '))
@@ -136,15 +204,20 @@ async function refreshKline(kline, days, log) {
 }
 
 /**
- * 交易日序列锚点：取行数最多的那只 ETF。
- * 原来写死 510300，一旦这只抓取失败整次构建就挂，在 CI 里很脆弱。
+ * 交易日序列锚点：优先取最新日期最靠后的那只，同日期再取行数最多的。
+ * 不能只比行数：某只失败的 ETF 可能带着更长的旧缓存，会把整个日期轴拖回去。
  */
 function pickAnchor(kline) {
   let best = null
+  let bestDate = ''
   Object.keys(kline).forEach((code) => {
     const item = kline[code]
     if (!item || !Array.isArray(item.rows) || !item.rows.length) return
-    if (!best || item.rows.length > best.rows.length) best = item
+    const lastDate = item.rows[item.rows.length - 1][0]
+    if (!best || lastDate > bestDate || (lastDate === bestDate && item.rows.length > best.rows.length)) {
+      best = item
+      bestDate = lastDate
+    }
   })
   return best
 }
@@ -496,6 +569,9 @@ async function buildSnapshot(options) {
 
 module.exports = {
   buildSnapshot,
+  refreshKline,
+  mergeNewRows,
+  pickAnchor,
   DEFAULT_CACHE_DIR,
   DEFAULT_HISTORY_DAYS,
   isoToday,

@@ -40,6 +40,14 @@ jobs:
           key: etf-cache-${{ github.run_id }}
           restore-keys: etf-cache-
 
+      # 干净检出里没有 dist/，不先取线上版本的话每次都会误判为“数据有变化”，
+      # 把旧数据的 updated / builtAt 刷成最新时间。取不到时退回原有逻辑（照常构建）。
+      - name: 读取线上快照用于判断变化
+        run: |
+          mkdir -p dist
+          curl -fsSL --retry 2 --max-time 20 "https://data.kaciry.com/snapshot.json?t=$(date +%s)" \
+            -o dist/snapshot.json || rm -f dist/snapshot.json
+
       # 只记录，不阻断：任何一个数据源慢/挂都不应该让整次构建失败
       - name: 数据源连通性
         continue-on-error: true
