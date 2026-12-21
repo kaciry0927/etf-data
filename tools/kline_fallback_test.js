@@ -2,6 +2,7 @@
 
 /**
  * 日线多源回退回归测试（不联网，mock 三个行情源）。
+ * 腾讯为主源（只补缓存后的新日期），新浪接替，东方财富最后兜底。
  * 背景：东方财富 push2his 全量 socket hang up 时，旧代码沿用 18 号缓存，
  * 导致交易日锚点不前进，后面所有依赖日期的数据都停在 18 号。
  *
@@ -43,18 +44,53 @@ function blankKline() {
   return kline
 }
 
-async function testFallbackWhenEastmoneyFails() {
+async function testTencentIsPrimary() {
   const kline = blankKline()
-  eastmoney.fetchKline = async () => { throw new Error('socket hang up') }
+  let eastmoneyCalls = 0
+  let sinaCalls = 0
+  eastmoney.fetchKline = async () => { eastmoneyCalls++; throw new Error('socket hang up') }
   tencent.fetchKline = async (code) => [{ date: end, close: 12.34 }]
-  sina.fetchKline = async () => { throw new Error('sina down') }
+  sina.fetchKline = async () => { sinaCalls++; throw new Error('sina down') }
   const logs = []
-  await refreshKline(kline, 5, (msg) => logs.push(msg), { retryDelays: [0], budgetMs: 60000 })
+  await refreshKline(kline, 5, (msg) => logs.push(msg), { budgetMs: 60000 })
   CODES.forEach((code) => {
-    assert.deepStrictEqual(kline[code].rows, [[before, 10], [end, 12.34]], code + ' 应被备用源补齐')
+    assert.deepStrictEqual(kline[code].rows, [[before, 10], [end, 12.34]], code + ' 应被腾讯主源补齐')
   })
-  assert(logs.some((line) => line.includes('东方财富 0/16') && line.includes('备用源补入新日期 16 只')))
-  console.log('PASS 东方财富全挂时由备用源补齐日期')
+  assert.strictEqual(eastmoneyCalls, 0, '腾讯成功后不应再请求东方财富')
+  assert.strictEqual(sinaCalls, 0, '腾讯成功后不应再请求新浪')
+  assert(logs.some((line) => line.includes('腾讯主源 16/16') && line.includes('补入新日期 16 只')))
+  console.log('PASS 腾讯主源成功时不再请求东财/新浪')
+}
+
+async function testSinaBackupWhenTencentFails() {
+  const kline = blankKline()
+  let eastmoneyCalls = 0
+  tencent.fetchKline = async () => { throw new Error('tencent down') }
+  sina.fetchKline = async () => [{ date: end, close: 12.34 }]
+  eastmoney.fetchKline = async () => { eastmoneyCalls++; throw new Error('socket hang up') }
+  const logs = []
+  await refreshKline(kline, 5, (msg) => logs.push(msg), { budgetMs: 60000 })
+  CODES.forEach((code) => {
+    assert.deepStrictEqual(kline[code].rows, [[before, 10], [end, 12.34]], code + ' 应由新浪接替补齐')
+  })
+  assert.strictEqual(eastmoneyCalls, 0, '新浪成功后不应再请求东方财富')
+  assert(logs.some((line) => line.includes('备用源接管 16 只')))
+  assert(logs.some((line) => line.includes('腾讯失败，新浪补入 1 天')))
+  console.log('PASS 腾讯失败时新浪接替，且不请求东财')
+}
+
+async function testEastmoneyIsLastResort() {
+  const kline = blankKline()
+  tencent.fetchKline = async () => { throw new Error('tencent down') }
+  sina.fetchKline = async () => { throw new Error('sina down') }
+  eastmoney.fetchKline = async () => [{ date: before, close: 10.4 }, { date: end, close: 10.5 }]
+  const logs = []
+  await refreshKline(kline, 5, (msg) => logs.push(msg), { budgetMs: 60000 })
+  CODES.forEach((code) => {
+    assert.deepStrictEqual(kline[code].rows, [[before, 10.4], [end, 10.5]], '东财最后接管时应采用其完整复权序列')
+  })
+  assert(logs.some((line) => line.includes('东方财富全量 16 只')))
+  console.log('PASS 腾讯/新浪都失败时才用东财全量接管')
 }
 
 async function testAllSourcesDownFailsLoudly() {
@@ -64,7 +100,7 @@ async function testAllSourcesDownFailsLoudly() {
   sina.fetchKline = async () => { throw new Error('sina down') }
   let error = null
   try {
-    await refreshKline(kline, 5, null, { retryDelays: [0], budgetMs: 60000 })
+    await refreshKline(kline, 5, null, { budgetMs: 60000 })
   } catch (e) {
     error = e
   }
@@ -72,16 +108,18 @@ async function testAllSourcesDownFailsLoudly() {
   console.log('PASS 三个行情源全部失败时构建抛错')
 }
 
-async function testPrimaryWinsOverNewerFallbackValue() {
+async function testPrimaryKeepsAdjustedHistoryAndIgnoresBackupValue() {
   const kline = blankKline()
-  eastmoney.fetchKline = async () => [{ date: before, close: 10 }, { date: end, close: 10.5 }]
-  tencent.fetchKline = async () => [{ date: before, close: 99 }, { date: end, close: 99 }]
-  sina.fetchKline = async () => { throw new Error('sina down') }
-  await refreshKline(kline, 5, null, { retryDelays: [0], budgetMs: 60000 })
+  let backupCalls = 0
+  tencent.fetchKline = async () => [{ date: before, close: 99 }, { date: end, close: 10.5 }]
+  sina.fetchKline = async () => { backupCalls++; return [{ date: end, close: 99 }] }
+  eastmoney.fetchKline = async () => { backupCalls++; return [{ date: end, close: 99 }] }
+  await refreshKline(kline, 5, null, { budgetMs: 60000 })
   CODES.forEach((code) => {
-    assert.deepStrictEqual(kline[code].rows, [[before, 10], [end, 10.5]], '东方财富成功时保留其复权价')
+    assert.deepStrictEqual(kline[code].rows, [[before, 10], [end, 10.5]], '腾讯只需补新日期，已有复权历史不能被改写')
   })
-  console.log('PASS 主源成功时不被备用源覆盖')
+  assert.strictEqual(backupCalls, 0)
+  console.log('PASS 腾讯主源只追加新日期，不改写缓存历史')
 }
 
 function testMergeOnlyAppendsNewDates() {
@@ -109,9 +147,11 @@ function testAnchorPrefersNewerRowsOverLongerOldCache() {
 
 async function main() {
   try {
-    await testFallbackWhenEastmoneyFails()
+    await testTencentIsPrimary()
+    await testSinaBackupWhenTencentFails()
+    await testEastmoneyIsLastResort()
     await testAllSourcesDownFailsLoudly()
-    await testPrimaryWinsOverNewerFallbackValue()
+    await testPrimaryKeepsAdjustedHistoryAndIgnoresBackupValue()
     testMergeOnlyAppendsNewDates()
     testAnchorPrefersNewerRowsOverLongerOldCache()
   } finally {

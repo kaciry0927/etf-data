@@ -59,6 +59,8 @@ jobs:
             code=$(curl -s -o /dev/null -m 10 -A "Mozilla/5.0" -w "%{http_code}" "$@")
             echo "$code  ${!#}"
           }
+          check "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh510300,day,,,2,"
+          check "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=sh510300&scale=240&ma=no&datalen=2"
           check "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=1.510300&fields1=f1&fields2=f51,f53&klt=101&fqt=1&beg=20261101&end=$c"
           check "https://www.cffex.com.cn/sj/ccpm/${c:0:6}/${c:6:2}/IH.xml"
           check "https://www.szse.cn/api/report/ShowReport?SHOWTYPE=xlsx&CATALOGID=scsj_fund_jjgm&TABKEY=tab1&txtStart=$d&txtEnd=$d&jjlb=ETF"

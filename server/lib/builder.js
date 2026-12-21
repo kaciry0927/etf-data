@@ -117,76 +117,85 @@ async function refreshKline(kline, days, log, testOptions) {
   const failures = []
   const opts = testOptions || {}
 
-  // 单只 ETF 失败不应该让整次构建失败：东财对机房 IP 会直接掐连接
-  // （socket hang up）。主源失败后用腾讯 / 新浪日线补新日期；放慢节奏、
-  // 限制总耗时，避免 16 只串行重试拖垮整次构建。
-  const RETRY_DELAYS = Array.isArray(opts.retryDelays) ? opts.retryDelays : [0, 1200]
+  // 东方财富 push2his 对 GitHub Actions 出口 IP 持续 socket hang up，
+  // 每次 16 只全部失败还会白白拖慢一分钟。默认改为腾讯日线做主源，
+  // 只把缓存之后的新日期补进来；腾讯失败再走新浪，最后才试东方财富。
+  // （老缓存/seed 里的前复权历史保持不变。）
   const deadline = Date.now() + (Number(opts.budgetMs) || 120000)
-  // 备用源覆盖最近约 180 个交易日，既够补 CI 缓存，也够空缓存时从头生成
+  // 腾讯 / 新浪覆盖最近约 180 个交易日，既够补 CI 缓存，也够空缓存时从头生成
   const fallbackCount = Math.min(640, Math.max(30, Math.ceil(Number(days) || DEFAULT_HISTORY_DAYS) + 30))
   let skipped = 0
   let primaryOk = 0
-  let fallbackOk = 0
-  let fallbackAddedCodes = 0
+  let backupOk = 0
+  let newDateCodes = 0
+  let eastmoneyFull = 0
 
   await mapLimit(CODES, 2, async (code) => {
     if (Date.now() > deadline) {
       skipped++
       return
     }
-    let emRows = null
+    let rows = null
+    let sourceName = ''
     let lastError = ''
 
-    for (let attempt = 0; attempt < RETRY_DELAYS.length; attempt++) {
-      if (RETRY_DELAYS[attempt]) await sleep(RETRY_DELAYS[attempt])
-      try {
-        const rows = await eastmoney.fetchKline(code, beg, end)
-        if (!rows || !rows.length) throw new Error('返回空数据')
-        emRows = rows
-        primaryOk++
-        kline[code] = {
-          updated: end,
-          rows: rows.map((r) => [r.date, r.close])
+    try {
+      rows = await tencent.fetchKline(code, { count: fallbackCount })
+      if (!rows || !rows.length) throw new Error('返回空数据')
+      primaryOk++
+      sourceName = '腾讯'
+    } catch (e) {
+      lastError = '腾讯：' + (e.message || e)
+    }
+
+    if (!rows) {
+      const backups = [
+        { name: '新浪', fetch: () => sina.fetchKline(code, { count: fallbackCount }) },
+        { name: '东方财富', fetch: () => eastmoney.fetchKline(code, beg, end) }
+      ]
+      for (const backup of backups) {
+        try {
+          const picked = await backup.fetch()
+          if (!picked || !picked.length) throw new Error('返回空数据')
+          rows = picked
+          sourceName = backup.name
+          backupOk++
+          break
+        } catch (e) {
+          lastError += ' | ' + backup.name + '：' + (e.message || e)
         }
-        break
-      } catch (e) {
-        lastError = e.message
       }
     }
 
-    // 东方财富失败时，依次用腾讯 / 新浪的日线补缓存里缺的新日期。
-    // 即使东方财富成功，也检查一遍备用源：主源偶发只返回到上一交易日。
-    let sourceOk = !!emRows
-    let added = 0
-    const fallbackSources = [
-      { name: '腾讯', fetch: (c, count) => tencent.fetchKline(c, { count }) },
-      { name: '新浪', fetch: (c, count) => sina.fetchKline(c, { count }) }
-    ]
-    for (const source of fallbackSources) {
-      try {
-        const rows = await source.fetch(code, fallbackCount)
-        if (!rows || !rows.length) continue
-        sourceOk = true
-        fallbackOk++
-        const base = (kline[code] && kline[code].rows) || []
-        const merged = mergeNewRows(base, rows)
-        if (merged.added) {
-          kline[code] = { updated: end, rows: merged.rows }
-          added += merged.added
-        }
-      } catch (e) {
-        lastError += (lastError ? ' | ' : '') + source.name + '：' + e.message
-      }
+    if (!rows) {
+      failures.push(code + ' ' + lastError)
+      return
     }
-    if (added) fallbackAddedCodes++
-    if (!sourceOk) failures.push(code + ' ' + lastError)
-    else if (log && !emRows && added) log('[kline] ' + code + ' 东方财富失败，备用源补入 ' + added + ' 天')
+
+    const base = (kline[code] && kline[code].rows) || []
+    const beforeLast = base.length ? base[base.length - 1][0] : ''
+
+    if (sourceName === '东方财富') {
+      // 东财给的是全量前复权序列；腾讯、新浪都失败后再让它全量接管
+      kline[code] = { updated: end, rows: rows.map((r) => [r.date, r.close]) }
+      eastmoneyFull++
+      if (beforeLast && rows[rows.length - 1].date > beforeLast) newDateCodes++
+      if (log) log('[kline] ' + code + ' 腾讯/新浪失败，东方财富前复权全量接管')
+      return
+    }
+
+    const merged = mergeNewRows(base, rows)
+    if (merged.added) {
+      kline[code] = { updated: end, rows: merged.rows }
+      newDateCodes++
+      if (log && sourceName !== '腾讯') log('[kline] ' + code + ' 腾讯失败，' + sourceName + '补入 ' + merged.added + ' 天')
+    }
   })
 
   if (skipped && log) log('[kline] 超过 120 秒预算，跳过 ' + skipped + ' 只（沿用缓存）')
 
-  if (primaryOk === 0 && fallbackOk === 0) {
-    throw new Error('全部 ETF 日线抓取失败（东方财富、腾讯、新浪均不可用），拒绝沿用旧缓存继续构建')
+  if (primaryOk + backupOk === 0) {
+    throw new Error('全部 ETF 日线抓取失败（腾讯、新浪、东方财富均不可用），拒绝沿用旧缓存继续构建')
   }
 
   if (log) {
@@ -194,8 +203,9 @@ async function refreshKline(kline, days, log, testOptions) {
       .map((code) => (kline[code] && kline[code].rows ? kline[code].rows.length : 0))
       .sort((a, b) => b - a)
     log(
-      '[kline] 东方财富 ' + primaryOk + '/' + CODES.length +
-      ' 只成功 · 备用源 ' + fallbackOk + ' 次成功 · 备用源补入新日期 ' + fallbackAddedCodes + ' 只' +
+      '[kline] 腾讯主源 ' + primaryOk + '/' + CODES.length +
+      ' 只成功 · 备用源接管 ' + backupOk + ' 只 · 补入新日期 ' + newDateCodes + ' 只' +
+      (eastmoneyFull ? '（其中东方财富全量 ' + eastmoneyFull + ' 只）' : '') +
       (failures.length ? ' · ' + failures.length + ' 只仍沿用缓存' : '') +
       ' · 行数最多 ' + (rows[0] || 0) + ' 天'
     )
